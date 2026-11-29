@@ -104,6 +104,24 @@ $env:PARKING_PASSAGE_KEY = (Get-Content 'data/runtime/physical-inferred-joint/ke
 
 If the camera environment lacks Paho, install `paho-mqtt==2.1.0` as in the simulation setup. An existing SQLite ledger is bound to its original mode. Use the matching ledger and photo directory on restart, and switch back to the simulation configuration and its original directory to run G3/A3 again.
 
-**Physical-mode API differences.** Status and authenticated health report `gate_mode:"physical_inferred_test"`. Arrivals, command ACKs and feedback must include the Boolean `simulation:false`. The entrance OPEN includes the same flag. Physical ACKs omit `physical_movement`. To advance a visit, feedback must be `state:"completed"`, `simulation:false`, `passage_confirmed:false`, `passage_basis:"inferred_clearance"`, and `reason:null`. It must match the arrival, direction, and entrance command ID, or the null command ID for a local exit. A receipt is unchanged and confirms durable storage. An exact retry returns the same receipt.
+**Physical-mode API differences.** Status and authenticated health report `gate_mode:"physical_inferred_test"`. Arrivals, OPEN, command ACKs and feedback use `simulation:false`. Physical ACKs omit `physical_movement`. To advance a visit, feedback must be `state:"completed"`, `simulation:false`, `passage_confirmed:false`, `passage_basis:"inferred_clearance"`, and `reason:null`. It must match the arrival, direction, and command ID. Legacy local exit feedback uses a null command ID. A receipt confirms durable storage. An exact retry returns the same receipt.
+
+The recognition-gated `R3` physical firmware emits `authorization_required:true` on U2 arrivals. For either lane, the worker waits one second before requesting a camera capture. The API discards the first buffered frame and returns the next JPEG for recognition. At exit, the worker reads the plate and requests an OPEN for an exact active visit using that visit's vehicle type and a verified issuance time. A failed match or expired attempt leaves the gate waiting for authorization and the bay occupied. The UNO displays the plate and vehicle type before an entrance opening. An authorized exit opens without an LCD write. Flash the matching UNO and ESP32 firmware before starting this workflow. The dashboard readiness endpoint reports `exit_authorization_required:true` when the controller advertises it.
 
 Faulty, interrupted or unqualified cycles stay in review, with the entrance bay held or the original exit visit still active. After a worker restart, unresolved reservations or exit matches move to review. Completed history returns `passage_basis` and `feedback_id` on events plus separate `entry_passage_basis`, `exit_passage_basis`, `entry_feedback_id` and `exit_feedback_id` on sessions. Render `inferred_clearance` as **Inferred**. The standalone camera dashboard already does this. The live hardware test remains separate from software verification.
+
+## Optional Supabase archive for physical visits
+
+Keep SQLite as the gate's parking ledger. Apply [migration 003](../migrations/003_physical_passage_sync.sql) to the intended Supabase project after the existing parking migrations. The server-side `.env` supplies `SUPABASE_URL`, `SUPABASE_SECRET_KEY` and `SUPABASE_STORAGE_BUCKET`. Preflight the private bucket and migration before enabling uploads:
+
+```text
+python scripts/sync_passage_supabase.py --check
+```
+
+Set `PARKING_PASSAGE_CLOUD_SYNC=true` for the physical parking API and restart it. Run a separate archive worker with the same flag and the same local SQLite and photo paths as the API:
+
+```text
+python scripts/sync_passage_supabase.py --database /path/to/parking.sqlite3 --photos /path/to/photos
+```
+
+New completed physical entrances enroll their visits for export. Their exits follow the same visit even if enrollment is paused. Existing test visits stay local. Each export uploads the original JPEG and optional plate crop, then imports the original visit ID, bay, timestamps, event ID and inferred-clearance feedback ID. The worker retries a pending export in order after outages. Gate authorization and local visit completion continue independently of the archive worker.

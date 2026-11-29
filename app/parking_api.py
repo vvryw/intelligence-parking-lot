@@ -15,6 +15,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, mo
 
 from .cameras import CameraRole
 from .parking_recognition import ParkingRecognition
+from .passage_api import authenticate
 from .schemas import parse_bbox
 
 logger = logging.getLogger(__name__)
@@ -52,9 +53,16 @@ def parking_router(service: ParkingRecognition, decode_upload) -> APIRouter:
     router = APIRouter(prefix="/parking", tags=["Parking and storage"])
 
     @router.get("/status")
-    async def status():
+    async def status(include_passage: bool = False):
         try:
-            return await asyncio.to_thread(service.store.status)
+            result = await asyncio.to_thread(service.store.status)
+            if include_passage and getattr(service.store, "passage_mode", False):
+                result["latest_passage"] = await asyncio.to_thread(service.store.latest_passage)
+                result["passage_lanes"] = {
+                    direction: await asyncio.to_thread(service.store.latest_passage, direction)
+                    for direction in ("entrance", "exit")
+                }
+            return result
         except (OSError, sqlite3.Error) as exc:
             raise HTTPException(503, "Parking database unavailable; availability is unknown") from exc
 
@@ -95,12 +103,19 @@ def parking_router(service: ParkingRecognition, decode_upload) -> APIRouter:
     async def analyze(
         image: UploadFile = File(...), camera: CameraRole = Form("entrance"),
         plate_bbox: str | None = Form(None), previous_observation_id: UUID | None = Form(None),
+        passage_arrival_id: str | None = Form(None, min_length=1, max_length=96, pattern=r"^[A-Za-z0-9:_-]+$"),
+        x_passage_key: str | None = Header(None),
     ):
+        if passage_arrival_id is not None:
+            if not getattr(service.store, "passage_mode", False):
+                raise HTTPException(409, "Passage mode is unavailable")
+            authenticate(x_passage_key)
         decoded = await decode_upload(image)
         try:
             return await asyncio.to_thread(
                 service.analyze, decoded, camera, parse_bbox(plate_bbox),
                 str(previous_observation_id) if previous_observation_id else None,
+                **({"arrival_id": passage_arrival_id} if passage_arrival_id is not None else {}),
             )
         except KeyError as exc:
             raise HTTPException(404, "Previous analysis not found") from exc

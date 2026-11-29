@@ -250,6 +250,25 @@ def test_two_cameras_keep_their_urls_and_capture_labels(monkeypatch):
         assert client.get("/camera/snapshot?camera=invalid").status_code == 422
 
 
+def test_triggered_snapshot_discards_the_buffered_frame(monkeypatch):
+    monkeypatch.setenv("ESP32_ENTRANCE_CAPTURE_URL", "http://entrance.test/capture")
+    monkeypatch.setattr(main, "warm_ocr", lambda: None)
+    calls = []
+
+    def fetch(url, timeout_seconds):
+        calls.append(url)
+        value = 10 if len(calls) == 1 else 160
+        return np.full((24, 32, 3), value, dtype=np.uint8), "capture.jpg"
+
+    monkeypatch.setattr(main, "fetch_camera_image", fetch)
+    with TestClient(main.app) as client:
+        photo = client.get("/camera/snapshot", params={"camera": "entrance", "fresh": "true"})
+        assert photo.status_code == 200
+        decoded = cv2.imdecode(np.frombuffer(photo.content, dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert int(decoded[0, 0, 0]) == 160
+        assert calls == ["http://entrance.test/capture"] * 2
+
+
 def test_exit_capture_and_plate_read_never_classify(monkeypatch):
     image = np.zeros((200, 320, 3), dtype=np.uint8)
     cv2.rectangle(image, (100, 100), (216, 130), (255, 255, 255), -1)

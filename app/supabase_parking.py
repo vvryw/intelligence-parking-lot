@@ -80,6 +80,41 @@ class SupabaseParkingStore:
             "p_require_sensors": self.require_sensors,
         })
 
+    def check_physical_passage_sync(self):
+        bucket = self._request("GET", f"/storage/v1/bucket/{self.bucket}").json()
+        if not isinstance(bucket, dict) or bucket.get("public") is not False:
+            raise ValueError("Passage sync requires a private Supabase bucket")
+        self._request("GET", "/rest/v1/parking_events",
+                      params={"select": "passage_basis,feedback_id", "limit": 0})
+
+    def sync_physical_passage(self, event: dict, source: ParkingStore) -> None:
+        observation = source.observation(event["observation_id"])
+        media = []
+        for kind in ("photo", "crop"):
+            media_id = observation[f"{kind}_id"]
+            if media_id is None:
+                continue
+            data = source.media_path(media_id).read_bytes()
+            object_path = f"observations/{observation['id']}/{kind}.jpg"
+            target = f"{self.bucket}/{object_path}"
+            try:
+                self._request("POST", f"/storage/v1/object/{target}", content=data,
+                              headers={"Content-Type": "image/jpeg", "x-upsert": "false"})
+            except OSError as upload_error:
+                try:
+                    existing = self._request("GET", f"/storage/v1/object/authenticated/{target}")
+                except OSError:
+                    raise upload_error from None
+                if existing.content != data:
+                    raise ValueError("Existing Supabase photo differs from the local archive") from upload_error
+            media.append({"id": media_id, "object_path": object_path, "bytes": len(data),
+                          "created_at": observation["created_at"]})
+        receipt = self._rpc("parking_import_physical_passage", {
+            "p_event": event, "p_observation": observation, "p_media": media,
+        })
+        if not isinstance(receipt, dict) or receipt.get("event_id") != event["id"]:
+            raise OSError("Supabase did not acknowledge the passage event")
+
     def status(self) -> dict:
         result = self._rpc("parking_current_state", {"p_require_sensors": self.require_sensors})
         result["cloud_project"] = self.url.split("//", 1)[1].split(".", 1)[0]
@@ -117,7 +152,8 @@ def create_parking_store():
             raise ValueError("Passage mode requires local storage, explicit test paths, and PARKING_PASSAGE_KEY")
         from .passage_store import PassageParkingStore
 
-        return PassageParkingStore(database, photos, gate_mode)
+        cloud_sync = os.getenv("PARKING_PASSAGE_CLOUD_SYNC", "false").lower() == "true"
+        return PassageParkingStore(database, photos, gate_mode, cloud_sync=cloud_sync)
     if gate_mode != "simulation":
         raise ValueError("PARKING_PASSAGE_GATE_MODE requires the isolated passage API")
     if backend == "supabase":

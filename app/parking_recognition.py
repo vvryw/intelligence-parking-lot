@@ -23,9 +23,11 @@ class ParkingRecognition:
     def __init__(self, pipeline: ParkingAIPipeline, store: ParkingStore):
         self.pipeline, self.store = pipeline, store
 
-    def analyze(self, image, camera: str, bbox=None, previous_id: str | None = None) -> dict:
+    def analyze(self, image, camera: str, bbox=None, previous_id: str | None = None,
+                *, arrival_id: str | None = None) -> dict:
         started = perf_counter()
         fingerprint = hashlib.sha256(str(image.shape).encode() + image.tobytes()).hexdigest()
+        capture_id = self.store.save_arrival_capture(arrival_id, camera, jpeg_bytes(image)) if arrival_id else None
         vehicle = None
         if previous_id:
             previous = self.store.observation(previous_id)
@@ -61,7 +63,11 @@ class ParkingRecognition:
             "preprocess_ms": round(preprocess_ms, 1), "ocr_ms": round(ocr.processing_ms, 1),
             "model": vehicle.model if vehicle else None,
         }
-        observation = self.store.save_observation(camera, fingerprint, jpeg_bytes(image), crop_jpeg, recognition)
+        if capture_id:
+            observation = self.store.save_observation(
+                camera, fingerprint, None, crop_jpeg, recognition, capture_photo_id=capture_id)
+        else:
+            observation = self.store.save_observation(camera, fingerprint, jpeg_bytes(image), crop_jpeg, recognition)
         return {
             **recognition, "observation_id": observation["id"],
             "photo_url": observation["photo_url"], "crop_url": observation["crop_url"],

@@ -44,6 +44,13 @@ class WireEvent(StrictRequest):
 class Arrival(WireEvent):
     direction: Direction
     trigger: Literal["ultrasonic"]
+    authorization_required: Literal[True] | None = None
+
+    @model_validator(mode="after")
+    def check_exit_authorization(self):
+        if self.authorization_required and (self.direction != "exit" or self.simulation):
+            raise ValueError("Exit authorization requires physical exit telemetry")
+        return self
 
 
 class GateAck(WireEvent):
@@ -74,8 +81,8 @@ class Feedback(WireEvent):
 
     @model_validator(mode="after")
     def check_feedback(self):
-        if self.direction == "exit" and self.command_id is not None:
-            raise ValueError("Local exit requires null command_id")
+        if self.simulation and self.direction == "exit" and self.command_id is not None:
+            raise ValueError("Simulated local exit requires null command_id")
         if self.direction == "entrance" and self.state in {"opening", "completed"} and self.command_id is None:
             raise ValueError("Entrance opening and completion require the command ID")
         if self.passage_confirmed and (not self.simulation or self.state != "completed"):
@@ -104,7 +111,7 @@ class Cancellation(StrictRequest):
     confirmed_no_passage: StrictBool
 
 
-class EntranceCommand(StrictRequest):
+class GateCommand(StrictRequest):
     schema_version: Literal[1]
     event_id: Identifier
     producer_id: Literal["parking-passage-test"]
@@ -113,7 +120,7 @@ class EntranceCommand(StrictRequest):
     command_id: Identifier
     session_id: UUID
     decision_id: UUID
-    direction: Literal["entrance"]
+    direction: Direction
     action: Literal["OPEN"]
     issued_at: AwareDatetime
     expires_at: AwareDatetime
@@ -138,7 +145,7 @@ class ArrivalState(StrictRequest):
     passage_basis: Literal["supervised_simulation", "inferred_clearance"] | None
     completion_feedback_id: Identifier | None
     replayed: bool
-    command: EntranceCommand | None
+    command: GateCommand | None
 
 
 class FeedbackReceipt(StrictRequest):
@@ -158,7 +165,7 @@ class ReceiptResponse(StrictRequest):
 def wire_dict(event: WireEvent) -> dict:
     payload = event.model_dump(mode="json")
     # Preserve persisted pre-extension request fingerprints on simulation retries.
-    for name in ("simulation", "passage_basis"):
+    for name in ("simulation", "passage_basis", "authorization_required"):
         if name not in event.model_fields_set:
             payload.pop(name, None)
     return {**payload, "occurred_at": event.occurred_at.isoformat()}

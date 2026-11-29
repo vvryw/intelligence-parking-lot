@@ -138,14 +138,19 @@ class ParkingStore:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
-    def save_observation(self, camera: str, fingerprint: str, photo: bytes, crop: bytes | None, recognition: dict) -> dict:
+    def save_observation(self, camera: str, fingerprint: str, photo: bytes | None, crop: bytes | None, recognition: dict,
+                         *, capture_photo_id: str | None = None) -> dict:
         if camera not in {"entrance", "exit"}:
             raise ValueError("Unsupported camera")
         created = utc_now()
         media = []
         try:
-            photo_id, photo_path = self._write_media(photo)
-            media.append((photo_id, photo_path, len(photo)))
+            photo_id = capture_photo_id
+            if photo_id is None:
+                if photo is None:
+                    raise ValueError("A camera photo is required")
+                photo_id, photo_path = self._write_media(photo)
+                media.append((photo_id, photo_path, len(photo)))
             crop_id = None
             if crop is not None:
                 crop_id, crop_path = self._write_media(crop)

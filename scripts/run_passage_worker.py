@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event
-from time import monotonic
+from time import monotonic, sleep
 from uuid import uuid4
 
 import httpx
@@ -26,6 +26,7 @@ FEEDBACK = f"{PREFIX}/gate/feedback"
 FEEDBACK_ACK = f"{FEEDBACK}/ack"
 API_PREFIX = "/parking/passage"
 GATE_MODES = ("simulation", "physical_inferred_test")
+CAPTURE_SETTLE_SECONDS = 1
 logger = logging.getLogger(__name__)
 
 
@@ -85,28 +86,33 @@ class PassageWorker:
         if recorded["replayed"]:
             return
         aid, role = recorded["arrival_id"], recorded["direction"]
+        failure_reason = "camera_capture_failed"
         try:
-            photo = self.http.get("/camera/snapshot", params={"camera": role}, timeout=10)
+            sleep(CAPTURE_SETTLE_SECONDS)
+            photo = self.http.get("/camera/snapshot", params={"camera": role, "fresh": "true"}, timeout=10)
             photo.raise_for_status()
             if not photo.headers.get("content-type", "").startswith("image/jpeg") or not photo.content.startswith(b"\xff\xd8"):
                 raise ValueError("Camera did not return a fresh JPEG")
-            analyzed = self.http.post("/parking/analyze", data={"camera": role},
+            failure_reason = "recognition_request_failed"
+            analyzed = self.http.post("/parking/analyze", data={"camera": role, "passage_arrival_id": aid},
                                       files={"image": ("arrival.jpg", photo.content, "image/jpeg")})
             analyzed.raise_for_status()
             observation = analyzed.json()
             body = {"observation_id": observation["observation_id"]}
-            if role == "entrance" and self.clock.verified():
-                plate = observation.get("license_plate") or ""
-                lcd = self.lcd_map.get(plate, plate)
-                if 1 <= len(lcd) <= 16 and all(32 <= ord(char) <= 126 for char in lcd):
-                    body["lcd_plate"] = lcd
+            if (role == "entrance" or payload.get("authorization_required") is True) and self.clock.verified():
+                if role == "entrance":
+                    plate = observation.get("license_plate") or ""
+                    lcd = self.lcd_map.get(plate, plate)
+                    if 1 <= len(lcd) <= 16 and all(32 <= ord(char) <= 126 for char in lcd):
+                        body["lcd_plate"] = lcd
                 body["issued_at"] = self.clock().isoformat()
+            failure_reason = "authorization_prepare_failed"
             result = self.post(f"/arrivals/{aid}/prepare", body)
         except (httpx.HTTPError, ValueError, KeyError):
-            self.post(f"/arrivals/{aid}/review", {"reason": "capture_or_prepare_failed"})
+            self.post(f"/arrivals/{aid}/review", {"reason": failure_reason})
             raise
         command = result.get("command")
-        if command and result["state"] == "reserved" and not result["replayed"]:
+        if command and not result["replayed"]:
             self.pending[aid] = (command, 0.0)
         logger.info("%s %s: %s", role, aid, result["state"])
 
@@ -121,8 +127,8 @@ class PassageWorker:
             return
         result = self.post("/gate/ack" if topic == ACK else "/gate/feedback", data)
         pending = self.pending.get(data["arrival_id"])
-        fault_without_command = (topic == FEEDBACK and data.get("direction") == "entrance"
-                                 and data.get("command_id") is None and data["state"] in {"hold", "failed"})
+        fault_without_command = (topic == FEEDBACK and data.get("command_id") is None
+                                 and data["state"] in {"hold", "failed"})
         if pending and (fault_without_command or pending[0]["command_id"] == data.get("command_id")):
             self.pending.pop(data["arrival_id"])
         if result["receipt"]:
@@ -194,7 +200,8 @@ def main():
         client.on_connect = connected
         client.on_message = message
         worker.post("/worker/recover")
-        client.connect(sensor_env["MQTT_BIND_IP"], int(sensor_env.get("MQTT_PORT") or 1883), 15)
+        broker_host = os.environ.get("MQTT_HOST") or sensor_env["MQTT_BIND_IP"]
+        client.connect(broker_host, int(sensor_env.get("MQTT_PORT") or 1883), 15)
         client.loop_start()
         try:
             while True:

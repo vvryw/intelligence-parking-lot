@@ -43,15 +43,22 @@ def camera_address(camera: CameraRole = "entrance") -> str:
         raise HTTPException(503, str(exc)) from exc
 
 
-def read_camera(url: str, timeout_seconds: float = 10.0):
+def read_camera(url: str, timeout_seconds: float = 10.0, *, fresh: bool = False):
     # The ESP32 serves one HTTP request at a time. Release the lock before AI runs.
     role = "exit" if url == os.getenv("ESP32_EXIT_CAPTURE_URL", "").strip() else "entrance"
     with camera_locks[role]:
+        if fresh:
+            # The camera holds one frame. Return that buffer before requesting a new exposure.
+            started = perf_counter()
+            fetch_camera_image(url, timeout_seconds=timeout_seconds)
+            timeout_seconds -= perf_counter() - started
+            if timeout_seconds <= 0:
+                raise ImageSourceError("Camera did not refresh its frame in time")
         return fetch_camera_image(url, timeout_seconds=timeout_seconds)
 
 
-def camera_jpeg(url: str, *, timeout_seconds: float = 5.0, quality: int = 82) -> bytes:
-    image, _ = read_camera(url, timeout_seconds=timeout_seconds)
+def camera_jpeg(url: str, *, timeout_seconds: float = 5.0, quality: int = 82, fresh: bool = False) -> bytes:
+    image, _ = read_camera(url, timeout_seconds=timeout_seconds, fresh=fresh)
     encoded, data = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, quality])
     if not encoded:
         raise ImageSourceError("Could not encode camera preview")
@@ -98,11 +105,12 @@ async def camera_stream(camera: CameraRole = "entrance") -> StreamingResponse:
 
 
 @app.get("/camera/snapshot")
-async def camera_snapshot(background_tasks: BackgroundTasks, camera: CameraRole = "entrance") -> Response:
+async def camera_snapshot(background_tasks: BackgroundTasks, camera: CameraRole = "entrance",
+                          fresh: bool = False) -> Response:
     url = camera_address(camera)
     started = perf_counter()
     try:
-        photo = await asyncio.to_thread(camera_jpeg, url, timeout_seconds=8.0, quality=95)
+        photo = await asyncio.to_thread(camera_jpeg, url, timeout_seconds=8.0, quality=95, fresh=fresh)
     except ImageSourceError as exc:
         raise HTTPException(502, str(exc)) from exc
     elapsed_ms = (perf_counter() - started) * 1000

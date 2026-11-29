@@ -708,6 +708,18 @@
             "type": "string",
             "const": "ultrasonic",
             "title": "Trigger"
+          },
+          "authorization_required": {
+            "anyOf": [
+              {
+                "type": "boolean",
+                "const": true
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Authorization Required"
           }
         },
         "additionalProperties": false,
@@ -869,7 +881,7 @@
           "command": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/EntranceCommand"
+                "$ref": "#/components/schemas/GateCommand"
               },
               {
                 "type": "null"
@@ -898,7 +910,7 @@
         ],
         "title": "ArrivalState"
       },
-      "EntranceCommand": {
+      "GateCommand": {
         "properties": {
           "schema_version": {
             "type": "integer",
@@ -942,7 +954,10 @@
           },
           "direction": {
             "type": "string",
-            "const": "entrance",
+            "enum": [
+              "entrance",
+              "exit"
+            ],
             "title": "Direction"
           },
           "action": {
@@ -1009,7 +1024,7 @@
           "lcd_plate",
           "vehicle_type"
         ],
-        "title": "EntranceCommand"
+        "title": "GateCommand"
       },
       "Preparation": {
         "properties": {

@@ -19,10 +19,13 @@ def encode(value: dict) -> str:
 class PassageParkingStore(ParkingStore):
     passage_mode = True
 
-    def __init__(self, database, storage, gate_mode=SIMULATION):
+    def __init__(self, database, storage, gate_mode=SIMULATION, *, cloud_sync=False):
         if gate_mode not in {SIMULATION, PHYSICAL_INFERRED_TEST}:
             raise ValueError("Unknown passage gate mode")
         self.gate_mode = gate_mode
+        if cloud_sync and self.simulation:
+            raise ValueError("Passage cloud sync requires physical passage mode")
+        self.cloud_sync = cloud_sync
         super().__init__(database, storage)
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -42,6 +45,8 @@ class PassageParkingStore(ParkingStore):
                     db.execute("ALTER TABLE passage_arrivals ADD COLUMN passage_basis TEXT")
                 if "completion_feedback_id" not in columns:
                     db.execute("ALTER TABLE passage_arrivals ADD COLUMN completion_feedback_id TEXT")
+                if "capture_photo_id" not in columns:
+                    db.execute("ALTER TABLE passage_arrivals ADD COLUMN capture_photo_id TEXT REFERENCES media(id)")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS passage_arrivals (
                     id TEXT PRIMARY KEY, payload TEXT NOT NULL, direction TEXT NOT NULL,
@@ -50,7 +55,8 @@ class PassageParkingStore(ParkingStore):
                     session_id TEXT, space_id TEXT REFERENCES spaces(id),
                     plate TEXT, vehicle_type TEXT, command TEXT,
                     ack_state TEXT, state TEXT NOT NULL, reason TEXT,
-                    passage_basis TEXT, completion_feedback_id TEXT
+                    passage_basis TEXT, completion_feedback_id TEXT,
+                    capture_photo_id TEXT REFERENCES media(id)
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS passage_arrival_event
                     ON passage_arrivals(json_extract(payload, '$.event_id'));
@@ -66,6 +72,12 @@ class PassageParkingStore(ParkingStore):
                 );
                 CREATE INDEX IF NOT EXISTS passage_receipts_arrival
                     ON passage_receipts(arrival_id,kind);
+                CREATE TABLE IF NOT EXISTS passage_cloud_outbox (
+                    sequence INTEGER PRIMARY KEY, event_id TEXT NOT NULL UNIQUE REFERENCES events(id),
+                    synced_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS passage_cloud_pending ON passage_cloud_outbox(sequence)
+                    WHERE synced_at IS NULL;
             """)
 
     @property
@@ -119,6 +131,58 @@ class PassageParkingStore(ParkingStore):
         with self.connection() as db:
             return self._view(db, arrival_id)
 
+    def save_arrival_capture(self, arrival_id, camera, photo):
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            arrival = self._row(db, arrival_id)
+            if arrival["state"] != "capturing" or arrival["direction"] != camera:
+                raise ValueError("Capture must belong to the active arrival and its camera")
+            if arrival["capture_photo_id"]:
+                raise ValueError("This arrival already has a captured photo")
+            photo_id, path = self._write_media(photo)
+            try:
+                db.execute("INSERT INTO media VALUES (?,?,?,?)", (photo_id, path.name, len(photo), utc_now()))
+                db.execute("UPDATE passage_arrivals SET capture_photo_id=? WHERE id=?", (photo_id, arrival_id))
+                db.commit()
+            except Exception:
+                path.unlink(missing_ok=True)
+                raise
+        return photo_id
+
+    def latest_passage(self, direction=None):
+        where = " WHERE a.direction=?" if direction else ""
+        params = (direction,) if direction else ()
+        latest = " ORDER BY a.occurred_at DESC, a.rowid DESC LIMIT 1"
+        with self.connection() as db:
+            db.execute("BEGIN")
+            select = """SELECT a.id, a.direction, a.occurred_at, a.state, a.reason,
+                a.ack_state, a.plate, a.vehicle_type, o.recognition,
+                COALESCE(a.capture_photo_id,o.photo_id) AS photo_id, m.created_at AS captured_at,
+                json_extract(a.payload,'$.trigger') AS trigger,
+                (SELECT json_extract(payload,'$.reason') FROM passage_receipts
+                    WHERE arrival_id=a.id AND kind='ack'
+                    ORDER BY rowid DESC LIMIT 1) AS ack_reason,
+                (SELECT json_extract(payload,'$.reason') FROM passage_receipts
+                    WHERE arrival_id=a.id AND kind='feedback' AND json_extract(payload,'$.state') IN ('hold','failed')
+                    ORDER BY rowid DESC LIMIT 1) AS fault
+                FROM passage_arrivals a LEFT JOIN observations o ON o.id=a.observation_id
+                LEFT JOIN media m ON m.id=COALESCE(a.capture_photo_id,o.photo_id)"""
+            row = db.execute(select + where + latest, params).fetchone()
+            if row is None:
+                return {"arrival": None, "capture": None}
+            capture = row if row["photo_id"] else db.execute(
+                select + (where + " AND" if where else " WHERE") + " m.id IS NOT NULL" + latest, params
+            ).fetchone()
+        result = dict(row)
+        recognition = json.loads(result.pop("recognition") or "{}")
+        result["plate"] = recognition.get("license_plate") or result["plate"]
+        result["vehicle_type"] = result["vehicle_type"] or recognition.get("vehicle_type")
+        result["errors"] = recognition.get("errors") or []
+        return {"arrival": result, "capture": {
+            "arrival_id": capture["id"], "direction": capture["direction"],
+            "captured_at": capture["captured_at"], "photo_url": f"/parking/media/{capture['photo_id']}",
+        } if capture else None}
+
     def prepare(self, arrival_id, observation_id, lcd_plate, issued_at):
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -134,12 +198,15 @@ class PassageParkingStore(ParkingStore):
                 raise KeyError("Observation not found")
             if obs["camera"] != row["direction"] or obs["created_at"] < row["occurred_at"]:
                 raise ValueError("Observation must be a fresh capture for the arrival direction")
+            if row["capture_photo_id"] and row["capture_photo_id"] != obs["photo_id"]:
+                raise ValueError("Observation does not belong to the captured photo")
 
             recognition = json.loads(obs["recognition"])
             plate = canonical_plate(recognition.get("license_plate"))
             vehicle_type = recognition.get("vehicle_type")
             session = space = command = None
             state, reason = "review", "recognition_needs_review"
+            gated_exit = self._gated_exit(row)
 
             if recognition.get("eligible") is True and plate:
                 active = db.execute("SELECT * FROM sessions WHERE plate=? AND status='still_in'", (plate,)).fetchone()
@@ -147,22 +214,30 @@ class PassageParkingStore(ParkingStore):
                     if active and active["entered_at"] <= row["occurred_at"]:
                         session, space, vehicle_type = active["id"], active["space_id"], active["vehicle_type"]
                         state, reason = "matched", None
+                        if gated_exit:
+                            reason = (self._authorization_failure(row, lcd_plate, issued_at) if space_kind(vehicle_type)
+                                      else "unsupported_vehicle_type")
+                            if reason:
+                                state = "review"
                     else:
                         reason = "no_active_session_at_arrival"
                 else:
                     state, reason, space = self._reserve(db, row, plate, vehicle_type, active, lcd_plate, issued_at)
                     if space:
                         session = str(uuid4())
-                        command = {
-                            "schema_version": 1, "event_id": uuid4().hex, "producer_id": "parking-passage-test",
-                            "occurred_at": issued_at.isoformat(), "arrival_id": arrival_id, "command_id": uuid4().hex,
-                            "session_id": session, "decision_id": row["decision_id"], "direction": "entrance",
-                            "action": "OPEN", "issued_at": issued_at.isoformat(),
-                            "expires_at": (issued_at + timedelta(seconds=5)).isoformat(),
-                            "license_plate": plate, "lcd_plate": lcd_plate, "vehicle_type": vehicle_type,
-                        }
-                        if not self.simulation:
-                            command["simulation"] = False
+
+            if state == "reserved" or (gated_exit and state == "matched"):
+                command = {
+                    "schema_version": 1, "event_id": uuid4().hex, "producer_id": "parking-passage-test",
+                    "occurred_at": issued_at.isoformat(), "arrival_id": arrival_id, "command_id": uuid4().hex,
+                    "session_id": session, "decision_id": row["decision_id"], "direction": row["direction"],
+                    "action": "OPEN", "issued_at": issued_at.isoformat(),
+                    "expires_at": (issued_at + timedelta(seconds=5)).isoformat(),
+                    "license_plate": plate, "lcd_plate": "EXIT" if gated_exit else lcd_plate,
+                    "vehicle_type": vehicle_type,
+                }
+                if not self.simulation:
+                    command["simulation"] = False
 
             db.execute("""UPDATE passage_arrivals SET observation_id=?, session_id=?, space_id=?,
                 plate=?, vehicle_type=?, command=?, state=?, reason=? WHERE id=?""",
@@ -170,23 +245,34 @@ class PassageParkingStore(ParkingStore):
                  state, reason, arrival_id))
             self._apply_feedback(db, arrival_id)
             result = self._view(db, arrival_id)
-            if result["state"] == "reserved":
+            if result["state"] in {"reserved", "matched"}:
                 result["command"] = command
             db.commit()
             return result
+
+    @staticmethod
+    def _gated_exit(row):
+        return row["direction"] == "exit" and json.loads(row["payload"]).get("authorization_required") is True
+
+    @staticmethod
+    def _authorization_failure(row, lcd_plate, issued_at):
+        if row["direction"] == "entrance" and not lcd_plate:
+            return "lcd_mapping_required"
+        now = datetime.now(timezone.utc)
+        arrival = datetime.fromisoformat(row["occurred_at"])
+        if (not issued_at or abs((now - issued_at).total_seconds()) > 1
+                or not 0 <= (issued_at - arrival).total_seconds() < 15):
+            return f"{row['direction']}_authorization_window_elapsed_or_unverified"
+        return None
 
     @staticmethod
     def _reserve(db, row, plate, vehicle_type, active, lcd_plate, issued_at):
         kind = space_kind(vehicle_type)
         if not kind:
             return "review", "unsupported_vehicle_type", None
-        if not lcd_plate:
-            return "review", "lcd_mapping_required", None
-        now = datetime.now(timezone.utc)
-        arrival = datetime.fromisoformat(row["occurred_at"])
-        if (not issued_at or abs((now - issued_at).total_seconds()) > 1
-                or not 0 <= (issued_at - arrival).total_seconds() < 15):
-            return "review", "entrance_authorization_window_elapsed_or_unverified", None
+        failure = PassageParkingStore._authorization_failure(row, lcd_plate, issued_at)
+        if failure:
+            return "review", failure, None
         held = db.execute("""SELECT 1 FROM passage_arrivals WHERE direction='entrance'
             AND state IN ('reserved','review') AND plate=? AND space_id IS NOT NULL""", (plate,)).fetchone()
         if active or held:
@@ -213,11 +299,13 @@ class PassageParkingStore(ParkingStore):
 
             arrival = db.execute("SELECT * FROM passage_arrivals WHERE id=?", (aid,)).fetchone()
             if kind == "ack" and (arrival is None or not self._correlates(arrival, payload, kind)):
-                raise ValueError("Acknowledgement does not match an entrance command")
+                raise ValueError("Acknowledgement does not match a gate command")
             if arrival and kind == "feedback":
                 if payload["direction"] != arrival["direction"]:
                     raise ValueError("Feedback direction does not match the arrival")
-                if payload["command_id"] and arrival["command"] and not self._correlates(arrival, payload, kind):
+                check_command = self._gated_exit(arrival) or (payload["command_id"] is not None
+                    and (arrival["direction"] == "exit" or arrival["command"] is not None))
+                if check_command and not self._correlates(arrival, payload, kind):
                     raise ValueError("Feedback does not match the arrival and command")
 
             receipt = None
@@ -235,12 +323,12 @@ class PassageParkingStore(ParkingStore):
     def _correlates(row, message, kind):
         if message["occurred_at"] < row["occurred_at"]:
             return False
-        if row["direction"] == "exit":
+        if row["direction"] == "exit" and not PassageParkingStore._gated_exit(row):
             return kind == "feedback" and message["direction"] == "exit" and message["command_id"] is None
         if kind == "feedback" and message["command_id"] is None:
-            return message["direction"] == "entrance" and message["state"] in {"hold", "failed"}
+            return message["direction"] == row["direction"] and message["state"] in {"hold", "failed"}
         command = json.loads(row["command"]) if row["command"] else None
-        return bool(command and message.get("direction", "entrance") == "entrance"
+        return bool(command and message.get("direction", row["direction"]) == row["direction"]
                     and message["command_id"] == command["command_id"]
                     and message["occurred_at"] >= command["issued_at"])
 
@@ -275,7 +363,7 @@ class PassageParkingStore(ParkingStore):
                 return
         if proof:
             self._complete(db, row, proof, basis)
-        elif row["direction"] == "entrance":
+        elif row["command"]:
             acknowledgements = {m["state"] for kind, m in valid if kind == "ack"}
             movement = any(kind == "feedback" and m["state"] in {"opening", "completed"} for kind, m in valid)
             feedback_uncertain = any(kind == "feedback" and m["state"] in {"hold", "failed", "completed"}
@@ -288,8 +376,7 @@ class PassageParkingStore(ParkingStore):
             if "accepted" in acknowledgements:
                 db.execute("UPDATE passage_arrivals SET ack_state='accepted' WHERE id=?", (arrival_id,))
 
-    @staticmethod
-    def _complete(db, row, proof, passage_basis):
+    def _complete(self, db, row, proof, passage_basis):
         passed_at = proof["occurred_at"]
         session_id = row["session_id"]
         if row["direction"] == "entrance":
@@ -311,13 +398,36 @@ class PassageParkingStore(ParkingStore):
             row["vehicle_type"], row["space_id"], session_id, 1, reason, passed_at))
         db.execute("""UPDATE passage_arrivals SET state='completed',reason=?,passage_basis=?,
             completion_feedback_id=? WHERE id=?""", (reason, passage_basis, proof["event_id"], row["id"]))
+        # An enrolled visit always queues its exit, even if exports were paused in the meantime.
+        enrolled = self.cloud_sync if row["direction"] == "entrance" else db.execute("""
+            SELECT 1 FROM passage_cloud_outbox q JOIN events e ON e.id=q.event_id
+            WHERE e.session_id=? AND e.camera='entrance'""", (session_id,)).fetchone()
+        if enrolled:
+            db.execute("INSERT INTO passage_cloud_outbox(event_id) VALUES (?)", (row["decision_id"],))
+
+    def next_cloud_passage(self):
+        with self.connection() as db:
+            row = db.execute("""SELECT e.*,a.passage_basis,a.completion_feedback_id AS feedback_id
+                FROM passage_cloud_outbox q JOIN events e ON e.id=q.event_id
+                JOIN passage_arrivals a ON a.decision_id=e.id
+                WHERE q.synced_at IS NULL ORDER BY q.sequence LIMIT 1""").fetchone()
+        if row is None:
+            return None
+        return {**dict(row), "approved": bool(row["approved"])}
+
+    def mark_cloud_passage_synced(self, event_id):
+        with self.connection() as db:
+            db.execute("""UPDATE passage_cloud_outbox SET synced_at=?
+                WHERE event_id=? AND synced_at IS NULL""", (utc_now(), event_id))
+            db.commit()
 
     def review(self, arrival_id, reason):
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             self._row(db, arrival_id)
             db.execute("""UPDATE passage_arrivals SET state='review',reason=?
-                WHERE id=? AND state IN ('reserved','capturing') AND ack_state IS NULL""", (reason, arrival_id))
+                WHERE id=? AND ack_state IS NULL AND (state IN ('reserved','capturing')
+                    OR (state='matched' AND command IS NOT NULL))""", (reason, arrival_id))
             db.commit()
             return self._view(db, arrival_id)
 
