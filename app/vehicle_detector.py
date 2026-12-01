@@ -110,10 +110,11 @@ class GeminiVehicleDetector:
             return None, model
         return _usable_plate_bbox(raw, image, None), model
 
-    def detect(self, image: np.ndarray) -> VehicleResult:
+    def detect(self, image: np.ndarray, *, capture_timeout: float | None = None) -> VehicleResult:
         started = perf_counter()
         try:
-            payload, model = self.service.analyze_with_model(image, VEHICLE_PROMPT, VEHICLE_SCHEMA)
+            options = {} if capture_timeout is None else {"capture_timeout": capture_timeout}
+            payload, model = self.service.analyze_with_model(image, VEHICLE_PROMPT, VEHICLE_SCHEMA, **options)
             vehicle_type = normalize_vehicle_type(str(payload.get("vehicle_type", "unknown")))
             if vehicle_type not in VEHICLE_TYPES:
                 raise ValueError("Gemini returned an unsupported vehicle type")

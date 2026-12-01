@@ -7,7 +7,7 @@ import importlib.util
 import json
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event
@@ -27,6 +27,7 @@ FEEDBACK_ACK = f"{FEEDBACK}/ack"
 API_PREFIX = "/parking/passage"
 GATE_MODES = ("simulation", "physical_inferred_test")
 CAPTURE_SETTLE_SECONDS = 1
+MAX_ENTRANCE_CAPTURES = 4
 logger = logging.getLogger(__name__)
 
 
@@ -86,18 +87,36 @@ class PassageWorker:
         if recorded["replayed"]:
             return
         aid, role = recorded["arrival_id"], recorded["direction"]
+        window = 28 if self.gate_mode == "physical_inferred_test" else 15
+        triggered_at = datetime.fromisoformat(payload["occurred_at"])
+        age = max(0, (datetime.now(timezone.utc) - triggered_at).total_seconds())
+        deadline = monotonic() + window - age
         failure_reason = "camera_capture_failed"
         try:
             sleep(CAPTURE_SETTLE_SECONDS)
-            photo = self.http.get("/camera/snapshot", params={"camera": role, "fresh": "true"}, timeout=10)
-            photo.raise_for_status()
-            if not photo.headers.get("content-type", "").startswith("image/jpeg") or not photo.content.startswith(b"\xff\xd8"):
-                raise ValueError("Camera did not return a fresh JPEG")
-            failure_reason = "recognition_request_failed"
-            analyzed = self.http.post("/parking/analyze", data={"camera": role, "passage_arrival_id": aid},
-                                      files={"image": ("arrival.jpg", photo.content, "image/jpeg")})
-            analyzed.raise_for_status()
-            observation = analyzed.json()
+            max_captures = MAX_ENTRANCE_CAPTURES if role == "entrance" else 1
+            for attempt in range(max_captures):
+                failure_reason = "camera_capture_failed"
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise ValueError("No time remains for a fresh camera capture")
+                photo = self.http.get("/camera/snapshot", params={"camera": role, "fresh": "true"},
+                                      timeout=min(10, remaining))
+                photo.raise_for_status()
+                if not photo.headers.get("content-type", "").startswith("image/jpeg") or not photo.content.startswith(b"\xff\xd8"):
+                    raise ValueError("Camera did not return a fresh JPEG")
+                failure_reason = "recognition_request_failed"
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise ValueError("No time remains for recognition")
+                analyzed = self.http.post("/parking/analyze", data={"camera": role, "passage_arrival_id": aid},
+                                          files={"image": ("arrival.jpg", photo.content, "image/jpeg")}, timeout=remaining)
+                analyzed.raise_for_status()
+                observation = analyzed.json()
+                if observation.get("vehicle_type") != "unknown" or deadline - monotonic() < 8:
+                    break
+                if attempt + 1 < max_captures:
+                    logger.info("Entrance classification uncertain for %s; taking a fresh photo", aid)
             body = {"observation_id": observation["observation_id"]}
             if (role == "entrance" or payload.get("authorization_required") is True) and self.clock.verified():
                 if role == "entrance":

@@ -10,6 +10,7 @@ import cv2
 from .parking_store import ParkingStore, canonical_plate, space_kind
 from .pipeline import ParkingAIPipeline
 from .schemas import PipelineResult, VehicleResult
+from .vehicle_detector import GeminiVehicleDetector
 
 
 def jpeg_bytes(image) -> bytes:
@@ -37,7 +38,9 @@ class ParkingRecognition:
             if camera == "entrance" and cached:
                 vehicle = VehicleResult(**cached)
         if camera == "entrance" and vehicle is None:
-            vehicle = self.pipeline.vehicle_detector.detect(image)
+            detector = self.pipeline.vehicle_detector
+            options = {"capture_timeout": 6.0} if arrival_id and isinstance(detector, GeminiVehicleDetector) else {}
+            vehicle = detector.detect(image, **options)
         if bbox is None and vehicle:
             bbox = vehicle.plate_bbox
         crop_started = perf_counter()

@@ -76,6 +76,10 @@ class PassageParkingStore(ParkingStore):
                     sequence INTEGER PRIMARY KEY, event_id TEXT NOT NULL UNIQUE REFERENCES events(id),
                     synced_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS manual_parking_releases (
+                    record_id TEXT PRIMARY KEY, record_kind TEXT NOT NULL,
+                    space_id TEXT NOT NULL, released_at TEXT NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS passage_cloud_pending ON passage_cloud_outbox(sequence)
                     WHERE synced_at IS NULL;
             """)
@@ -83,6 +87,10 @@ class PassageParkingStore(ParkingStore):
     @property
     def simulation(self):
         return self.gate_mode == SIMULATION
+
+    @property
+    def authorization_window_seconds(self):
+        return 20 if self.simulation else 30
 
     def require_mode(self, payload):
         if payload.get("simulation", True) is not self.simulation:
@@ -119,7 +127,7 @@ class PassageParkingStore(ParkingStore):
 
             occurred_at = datetime.fromisoformat(payload["occurred_at"])
             age = (datetime.now(timezone.utc) - occurred_at).total_seconds()
-            if not -1 <= age < 18:
+            if not -1 <= age < self.authorization_window_seconds - 2:
                 raise ValueError("Arrival is outside the capture window")
             db.execute("""INSERT INTO passage_arrivals
                 (id,payload,direction,occurred_at,decision_id,state) VALUES (?,?,?,?,?,'capturing')""",
@@ -138,7 +146,10 @@ class PassageParkingStore(ParkingStore):
             if arrival["state"] != "capturing" or arrival["direction"] != camera:
                 raise ValueError("Capture must belong to the active arrival and its camera")
             if arrival["capture_photo_id"]:
-                raise ValueError("This arrival already has a captured photo")
+                previous = db.execute("SELECT recognition FROM observations WHERE photo_id=?",
+                                      (arrival["capture_photo_id"],)).fetchone()
+                if camera != "entrance" or not previous or json.loads(previous["recognition"]).get("vehicle_type") != "unknown":
+                    raise ValueError("This arrival already has a captured photo")
             photo_id, path = self._write_media(photo)
             try:
                 db.execute("INSERT INTO media VALUES (?,?,?,?)", (photo_id, path.name, len(photo), utc_now()))
@@ -254,23 +265,21 @@ class PassageParkingStore(ParkingStore):
     def _gated_exit(row):
         return row["direction"] == "exit" and json.loads(row["payload"]).get("authorization_required") is True
 
-    @staticmethod
-    def _authorization_failure(row, lcd_plate, issued_at):
+    def _authorization_failure(self, row, lcd_plate, issued_at):
         if row["direction"] == "entrance" and not lcd_plate:
             return "lcd_mapping_required"
         now = datetime.now(timezone.utc)
         arrival = datetime.fromisoformat(row["occurred_at"])
         if (not issued_at or abs((now - issued_at).total_seconds()) > 1
-                or not 0 <= (issued_at - arrival).total_seconds() < 15):
+                or not 0 <= (issued_at - arrival).total_seconds() < self.authorization_window_seconds - (5 if self.simulation else 2)):
             return f"{row['direction']}_authorization_window_elapsed_or_unverified"
         return None
 
-    @staticmethod
-    def _reserve(db, row, plate, vehicle_type, active, lcd_plate, issued_at):
+    def _reserve(self, db, row, plate, vehicle_type, active, lcd_plate, issued_at):
         kind = space_kind(vehicle_type)
         if not kind:
             return "review", "unsupported_vehicle_type", None
-        failure = PassageParkingStore._authorization_failure(row, lcd_plate, issued_at)
+        failure = self._authorization_failure(row, lcd_plate, issued_at)
         if failure:
             return "review", failure, None
         held = db.execute("""SELECT 1 FROM passage_arrivals WHERE direction='entrance'
@@ -334,7 +343,10 @@ class PassageParkingStore(ParkingStore):
 
     def _apply_feedback(self, db, arrival_id):
         row = self._row(db, arrival_id)
-        if row["session_id"] is None or row["state"] == "completed":
+        physical_entrance = not self.simulation and row["direction"] == "entrance"
+        awaiting_cloud_proof = (physical_entrance and row["state"] == "completed"
+                                and row["reason"] == "entry_registered" and row["passage_basis"] is None)
+        if row["session_id"] is None or (row["state"] == "completed" and not awaiting_cloud_proof):
             return
         messages = [(record["kind"], json.loads(record["payload"])) for record in db.execute(
             "SELECT kind,payload FROM passage_receipts WHERE arrival_id=?", (arrival_id,))]
@@ -343,6 +355,38 @@ class PassageParkingStore(ParkingStore):
         proof = next((m for kind, m in valid if kind == "feedback" and m["state"] == "completed"
                       and (m["passage_confirmed"] if self.simulation else
                            m.get("passage_basis") == basis and not m["passage_confirmed"])), None)
+        opening = next((m for kind, m in valid if kind == "feedback" and m["state"] == "opening"), None)
+        if physical_entrance and opening and row["state"] in {"reserved", "review"}:
+            self._complete(db, row, opening, None)
+            row = self._row(db, arrival_id)
+            awaiting_cloud_proof = True
+        if awaiting_cloud_proof:
+            # The local bay is occupied immediately. Cloud export retains the safe-close proof.
+            if row["ack_state"] != "accepted" and any(kind == "ack" and m["state"] == "accepted" for kind, m in valid):
+                db.execute("UPDATE passage_arrivals SET ack_state='accepted' WHERE id=?", (arrival_id,))
+            if proof:
+                db.execute("""UPDATE passage_arrivals SET passage_basis=?,completion_feedback_id=? WHERE id=?""",
+                           (basis, proof["event_id"], arrival_id))
+                if self.cloud_sync:
+                    db.execute("INSERT INTO passage_cloud_outbox(event_id) VALUES (?)", (row["decision_id"],))
+                    db.execute("""INSERT OR IGNORE INTO passage_cloud_outbox(event_id)
+                        SELECT decision_id FROM passage_arrivals
+                        WHERE session_id=? AND direction='exit' AND state='completed' AND passage_basis=?""",
+                               (row["session_id"], basis))
+            return
+        # A correlated physical exit trace can resolve a conflicting UART ACK.
+        recoverable_exit = (self._gated_exit(row) and (row["state"] == "matched" or row["reason"] in {
+            "rejected_before_movement", "gate_outcome_uncertain", "command_ack_timeout"}))
+        reconciled_passage = (not self.simulation and recoverable_exit and proof is not None
+                           and any(kind == "feedback" and m["state"] == "opening"
+                                   and m["occurred_at"] <= proof["occurred_at"] for kind, m in valid)
+                           and not any(kind == "feedback" and m["state"] in {"hold", "failed"}
+                                       and m.get("reason") not in {
+                                           "passage_unverified_safe_close", "controller_reason_17"}
+                                       for kind, m in valid))
+        if reconciled_passage:
+            self._complete(db, row, proof, basis)
+            return
         if row["state"] == "cancelled":
             if proof:
                 db.execute("UPDATE passage_arrivals SET reason='late_confirmation_after_cancellation' WHERE id=?",
@@ -368,7 +412,7 @@ class PassageParkingStore(ParkingStore):
             movement = any(kind == "feedback" and m["state"] in {"opening", "completed"} for kind, m in valid)
             feedback_uncertain = any(kind == "feedback" and m["state"] in {"hold", "failed", "completed"}
                                      for kind, m in valid)
-            if acknowledgements == {"rejected"} and not movement and not feedback_uncertain:
+            if not physical_entrance and acknowledgements == {"rejected"} and not movement and not feedback_uncertain:
                 db.execute("UPDATE passage_arrivals SET state='cancelled',reason='rejected_before_movement',ack_state='rejected' WHERE id=?",
                            (arrival_id,))
             elif acknowledgements & {"rejected", "unknown", "failed"} or feedback_uncertain:
@@ -402,7 +446,7 @@ class PassageParkingStore(ParkingStore):
         enrolled = self.cloud_sync if row["direction"] == "entrance" else db.execute("""
             SELECT 1 FROM passage_cloud_outbox q JOIN events e ON e.id=q.event_id
             WHERE e.session_id=? AND e.camera='entrance'""", (session_id,)).fetchone()
-        if enrolled:
+        if enrolled and passage_basis is not None:
             db.execute("INSERT INTO passage_cloud_outbox(event_id) VALUES (?)", (row["decision_id"],))
 
     def next_cloud_passage(self):
@@ -456,19 +500,50 @@ class PassageParkingStore(ParkingStore):
             db.commit()
             return self._view(db, arrival_id)
 
+    def release_selected(self, record_ids):
+        released_at = utc_now()
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for record_id in record_ids:
+                session = db.execute("SELECT space_id FROM sessions WHERE id=? AND status='still_in'",
+                                     (record_id,)).fetchone()
+                reservation = db.execute("""SELECT space_id,session_id FROM passage_arrivals
+                    WHERE id=? AND direction='entrance' AND state IN ('reserved','review')
+                    AND space_id IS NOT NULL""", (record_id,)).fetchone()
+                bay = session or reservation
+                if not bay:
+                    raise ValueError("A selected parking record changed. Refresh and select it again.")
+                session_id = record_id if session else reservation["session_id"]
+                commands = db.execute("SELECT command FROM passage_arrivals WHERE session_id=? AND command IS NOT NULL",
+                                      (session_id,)).fetchall()
+                if any(datetime.fromisoformat(json.loads(row["command"])["expires_at"]) + timedelta(seconds=1)
+                       >= datetime.now(timezone.utc) for row in commands):
+                    raise ValueError("An opening command is still active. Wait for the gate cycle to finish.")
+                if session:
+                    db.execute("UPDATE sessions SET status='left',exited_at=? WHERE id=?", (released_at, record_id))
+                else:
+                    db.execute("UPDATE passage_arrivals SET state='cancelled',reason='manual_parking_release' WHERE id=?",
+                               (record_id,))
+                db.execute("INSERT INTO manual_parking_releases VALUES (?,?,?,?)",
+                           (record_id, "session" if session else "reservation", bay["space_id"], released_at))
+            db.commit()
+        return {"released": len(record_ids)}
+
     def status(self):
         # Single read transaction keeps held bays and active sessions from
         # being counted as free during a concurrent passage update.
         with self.connection() as db:
             db.execute("BEGIN")
             status = self._status(db)
-            held = {row["space_id"]: row for row in db.execute("""SELECT space_id,plate,vehicle_type,state
+            held = {row["space_id"]: row for row in db.execute("""SELECT id,space_id,plate,vehicle_type,state
                 FROM passage_arrivals WHERE direction='entrance' AND state IN ('reserved','review')
                 AND space_id IS NOT NULL""")}
         for bay in status["spaces"]:
+            bay["release_id"] = bay["session_id"]
             reservation = held.get(bay["id"])
             if reservation and bay["status"] == "free":
                 bay.update(status=reservation["state"], plate=reservation["plate"], vehicle_type=reservation["vehicle_type"])
+                bay["release_id"] = reservation["id"]
                 counts = status["capacity"][bay["kind"]]
                 counts["available"] -= 1
                 counts["reserved"] = counts.get("reserved", 0) + 1
@@ -484,6 +559,8 @@ class PassageParkingStore(ParkingStore):
         if not session_ids and not event_ids:
             return history
         with self.connection() as db:
+            manual = {row["record_id"] for row in db.execute(
+                "SELECT record_id FROM manual_parking_releases WHERE record_kind='session'")}
             rows = db.execute(f"""SELECT decision_id,session_id,direction,passage_basis,completion_feedback_id
                 FROM passage_arrivals WHERE state='completed'
                 AND (session_id IN ({','.join('?' for _ in session_ids) or 'NULL'})
@@ -491,6 +568,8 @@ class PassageParkingStore(ParkingStore):
             by_event = {row["decision_id"]: dict(row) for row in rows}
         by_visit = {(item["session_id"], item["direction"]): item for item in by_event.values()}
         for session in history["sessions"]:
+            if session["id"] in manual:
+                session["exit_passage_basis"] = "manual_release"
             for direction, label in (("entrance", "entry"), ("exit", "exit")):
                 completed = by_visit.get((session["id"], direction))
                 if completed:

@@ -27,6 +27,11 @@ class CommitRequest(BaseModel):
     request_id: str = Field(default_factory=lambda: str(uuid4()), min_length=1, max_length=128)
 
 
+class ParkingRelease(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    record_ids: list[str] = Field(min_length=1, max_length=5)
+
+
 class SensorUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     space_id: Literal["VIP-1", "VIP-2", "NORMAL-1", "NORMAL-2", "NORMAL-3"]
@@ -51,6 +56,21 @@ class SensorBatch(BaseModel):
 
 def parking_router(service: ParkingRecognition, decode_upload) -> APIRouter:
     router = APIRouter(prefix="/parking", tags=["Parking and storage"])
+
+    @router.post("/release-selected")
+    async def release_selected(request: ParkingRelease):
+        if not getattr(service.store, "passage_mode", False):
+            raise HTTPException(409, "Manual releases require the passage ledger")
+        if len(set(request.record_ids)) != len(request.record_ids) or any(
+            not 1 <= len(item) <= 96 for item in request.record_ids
+        ):
+            raise HTTPException(400, "Select distinct parking records")
+        try:
+            return await asyncio.to_thread(service.store.release_selected, request.record_ids)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(503, "Could not update the parking ledger") from exc
 
     @router.get("/status")
     async def status(include_passage: bool = False):

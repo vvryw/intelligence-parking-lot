@@ -104,7 +104,8 @@ class Preparation(StrictRequest):
 
 
 class Review(StrictRequest):
-    reason: Literal["capture_or_prepare_failed", "command_ack_timeout"]
+    reason: Literal["capture_or_prepare_failed", "command_ack_timeout", "camera_capture_failed",
+                    "recognition_request_failed", "authorization_prepare_failed"]
 
 
 class Cancellation(StrictRequest):

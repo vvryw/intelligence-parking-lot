@@ -70,7 +70,7 @@ class GeminiJSONService:
         return payload
 
     def analyze_with_model(
-        self, image: np.ndarray, prompt: str, response_schema: dict[str, Any]
+        self, image: np.ndarray, prompt: str, response_schema: dict[str, Any], *, capture_timeout: float | None = None
     ) -> tuple[dict[str, Any], str]:
         if self._generate is not None:
             return self._generate(image, prompt, response_schema), self.model
@@ -103,10 +103,13 @@ class GeminiJSONService:
                 (self.model, min(self.timeout_seconds, PRIMARY_ATTEMPT_TIMEOUT_SECONDS)),
                 (FALLBACK_GEMINI_MODEL, min(self.timeout_seconds, FALLBACK_ATTEMPT_TIMEOUT_SECONDS)),
             ]
+        if capture_timeout is not None:
+            attempts = [(self.model, min(self.timeout_seconds, capture_timeout))]
         configured_keys = (
             api_key,
             os.getenv("GEMINI_API_KEY_SECONDARY", "").strip(),
             os.getenv("GEMINI_API_KEY_TERTIARY", "").strip(),
+            os.getenv("GEMINI_API_KEY_QUATERNARY", "").strip(),
         )
         api_keys = tuple(dict.fromkeys(key for key in configured_keys if key))
         # Select once per capture so a fallback does not advance the rotation.

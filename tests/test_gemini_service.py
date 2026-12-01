@@ -21,6 +21,7 @@ def service(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.delenv("GEMINI_API_KEY_SECONDARY", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY_TERTIARY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY_QUATERNARY", raising=False)
     monkeypatch.delenv("GEMINI_MODEL", raising=False)
     monkeypatch.delenv("GEMINI_TIMEOUT_SECONDS", raising=False)
     return GeminiJSONService()
@@ -125,3 +126,20 @@ def test_rotates_keys_per_classification_even_when_a_model_falls_back(service, m
         ("second-test-key", "gemini-3.5-flash-lite"),
         ("second-test-key", "gemini-3.1-flash-lite"),
     ]
+
+
+def test_gate_capture_rotates_all_four_configured_keys(service, monkeypatch):
+    for suffix in ("SECONDARY", "TERTIARY", "QUATERNARY"):
+        monkeypatch.setenv(f"GEMINI_API_KEY_{suffix}", suffix)
+    seen = []
+
+    def respond(request):
+        seen.append(request.headers["x-goog-api-key"])
+        return model_response("car")
+
+    image = np.zeros((10, 10, 3), dtype=np.uint8)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        service._client = client
+        for _ in range(5):
+            service.analyze_with_model(image, "classify", {}, capture_timeout=6)
+    assert seen == ["test-key", "SECONDARY", "TERTIARY", "QUATERNARY", "test-key"]

@@ -190,6 +190,15 @@ def test_entrance_reserves_before_open_and_finalizes_after_confirmed_feedback(jo
         assert retry.json()["receipt"] == receipt[1]
 
 
+def test_uncertain_entrance_classification_recaptures(joint):
+    _, worker, frames, _, _ = joint
+    good = RecognitionFixture().detect(None)
+    with patch.object(RecognitionFixture, "detect", side_effect=[VehicleResult(), good]):
+        worker.arrival(arrival("retry-entrance", "entrance"))
+    assert frames == ["entrance", "entrance"]
+    assert "retry-entrance" in worker.pending
+
+
 def test_duplicate_entrance_has_one_snapshot_and_command_and_rejection_releases_hold(joint):
     http, worker, frames, published, _ = joint
     message, command = reserve(worker, published)
@@ -324,6 +333,47 @@ def test_gated_exit_captures_once_and_authorizes_the_matched_visit(physical):
     assert bay(http)["status"] == "occupied"
     wire(worker, FEEDBACK, physical_feedback("gated-exit", "exit", command["command_id"]))
     assert bay(http)["status"] == "free"
+
+
+def test_gated_exit_recovers_rejected_ack_after_safe_close(physical):
+    http, worker, _, published, _ = physical
+    entry = physical_open(worker, published)
+    wire(worker, FEEDBACK, physical_feedback("entry-p3", "entrance", entry["command_id"]))
+    aid = "gated-exit-rejected-ack"
+    wire(worker, ARRIVAL, {**arrival(aid, "exit"), "simulation": False, "authorization_required": True})
+    worker.tick()
+    command_id = published[-1][1]["command_id"]
+    wire(worker, ACK, event(aid, ack_id="exit-rejected", command_id=command_id,
+                            state="rejected", simulation=False, reason="uno_rejected"))
+    assert bay(http)["status"] == "occupied"
+    opening = {**physical_feedback(aid, "exit", command_id, outcome="unverified"), "state": "opening"}
+    wire(worker, FEEDBACK, opening)
+    assert bay(http)["status"] == "occupied"
+    legacy_close = {**physical_feedback(aid, "exit", command_id, outcome="fault"),
+                    "reason": "passage_unverified_safe_close"}
+    wire(worker, FEEDBACK, legacy_close)
+    assert bay(http)["status"] == "occupied"
+    wire(worker, FEEDBACK, physical_feedback(aid, "exit", command_id))
+    assert bay(http)["status"] == "free"
+
+
+def test_authorized_entry_occupies_bay_on_opening_even_if_close_needs_review(physical):
+    http, worker, _, published, store = physical
+    store.cloud_sync = True
+    command_id = physical_open(worker, published)["command_id"]
+    wire(worker, ACK, event("entry-p3", ack_id="entry-accepted", command_id=command_id,
+                            state="accepted", status="accepted", simulation=False, reason=None))
+    wire(worker, FEEDBACK, {**physical_feedback("entry-p3", "entrance", command_id, outcome="unverified"),
+                            "state": "opening"})
+    assert bay(http)["status"] == "occupied"
+    assert store.next_cloud_passage() is None
+    wire(worker, FEEDBACK, {**physical_feedback("entry-p3", "entrance", command_id, outcome="fault"),
+                            "reason": "controller_reason_17"})
+    assert bay(http)["status"] == "occupied"
+    wire(worker, FEEDBACK, physical_feedback("entry-p3", "entrance", command_id))
+    assert bay(http)["status"] == "occupied"
+    assert store.next_cloud_passage()["passage_basis"] == "inferred_clearance"
+    assert len(http.get("/parking/history").json()["events"]) == 1
 
 
 def test_gated_exit_without_an_active_visit_does_not_open(physical):
